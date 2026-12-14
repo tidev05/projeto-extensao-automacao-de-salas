@@ -18,16 +18,47 @@ export function createRoom(rooms, input, id) {
     return { ok: false, error: 'Já existe uma sala com esse nome neste andar, inclusive entre as desativadas.' };
   }
   if (!id || rooms.some((room) => room.id === id)) return { ok: false, error: 'Não foi possível identificar a nova sala. Tente novamente.' };
+
+  const tuyaDoorDeviceId = String(input.tuyaDoorDeviceId || '').trim();
+  const tuyaDoorDpCode = String(input.tuyaDoorDpCode || '').trim();
+
   return {
     ok: true,
-    room: { id, name, floor: input.floor, type: input.type, active: input.active !== false, online: true, light: false, doorOpen: false, acOn: false, acTemp: 22 }
+    room: {
+      id,
+      name,
+      floor: input.floor,
+      type: input.type,
+      active: input.active !== false,
+      ...(tuyaDoorDeviceId ? { tuyaDoorDeviceId } : {}),
+      ...(tuyaDoorDpCode ? { tuyaDoorDpCode } : {}),
+      online: true,
+      light: false,
+      doorOpen: false,
+      acOn: false,
+      acTemp: 22
+    }
   };
 }
 
-// Persiste apenas o cadastro. Telemetria e histórico continuam sendo dados da sessão.
+// Persiste o cadastro e os vínculos de dispositivos IoT (como o ID da porta na Tuya).
 export function saveRoomRegistry(storage, rooms) {
-  storage.setItem(ROOM_STORAGE_KEY, JSON.stringify(rooms.map(({ id, name, floor, type, active }) => ({
-    id, name, floor, type, active: active !== false
+  storage.setItem(ROOM_STORAGE_KEY, JSON.stringify(rooms.map(({
+    id,
+    name,
+    floor,
+    type,
+    active,
+    tuyaDoorDeviceId,
+    tuyaDoorDpCode
+  }) => ({
+    id,
+    name,
+    floor,
+    type,
+    active: active !== false,
+    ...(tuyaDoorDeviceId ? { tuyaDoorDeviceId } : {}),
+    ...(tuyaDoorDpCode ? { tuyaDoorDpCode } : {})
   }))));
 }
 
@@ -44,9 +75,11 @@ export function loadRoomRegistry(storage) {
       const result = createRoom(loaded, record, record.id);
       if (!result.ok) return defaults();
       const seed = INITIAL_ROOMS.find((room) => room.id === record.id);
-      loaded.push({ ...seed, ...result.room, ...(seed ? {
-        online: seed.online, light: seed.light, doorOpen: seed.doorOpen, acOn: seed.acOn, acTemp: seed.acTemp
-      } : {}) });
+      loaded.push({
+        ...seed, ...result.room, ...(seed ? {
+          online: seed.online, light: seed.light, doorOpen: seed.doorOpen, acOn: seed.acOn, acTemp: seed.acTemp
+        } : {})
+      });
     }
     return loaded;
   } catch {

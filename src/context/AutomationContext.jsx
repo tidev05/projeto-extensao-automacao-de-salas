@@ -6,6 +6,12 @@ import {
 
 import { buildRoomCommandBatch } from '../services/roomCommands';
 import { createRoom, loadRoomRegistry, saveRoomRegistry } from '../services/roomRegistry';
+import {
+  sendTuyaDoorCommand,
+  fetchTuyaDoorStatus,
+  resolveRoomDoorDevice,
+  saveDoorDeviceBinding
+} from '../services/tuyaDoorService';
 
 import { AutomationContext } from './automationState';
 import { createId } from '../services/createId';
@@ -151,7 +157,7 @@ export function AutomationProvider({ children }) {
     return toPublicProfile(users[0]);
   });
 
-  // Estado dos Ambientes (IoT Simulation State)
+  // Estado dos Ambientes (IoT State)
   const [rooms, setRooms] = useState(() => loadRoomRegistry({ getItem: (key) => window.localStorage.getItem(key) }));
   const activeRooms = useMemo(() => rooms.filter((room) => room.active !== false), [rooms]);
   const [reservationStore, setReservationStore] = useState(loadReservationStore);
@@ -514,7 +520,49 @@ export function AutomationProvider({ children }) {
     setLastSync(timeStr.replace(' - ', ' às '));
   };
 
-  // Executa comando simulado IoT com feedback de carregamento e bloqueio real quando Offline
+  // Sincroniza status real (online/offline e aberta/fechada) de uma porta vinculada à Tuya
+  const syncRoomDoorStatus = async (roomId) => {
+    const targetRoom = rooms.find((r) => r.id === roomId);
+    if (!targetRoom || !resolveRoomDoorDevice(targetRoom)) return;
+    const status = await fetchTuyaDoorStatus(targetRoom);
+    if (!status.ok || status.skipped) return;
+    setRooms((prev) =>
+      prev.map((r) => {
+        if (r.id !== roomId) return r;
+        return {
+          ...r,
+          online: typeof status.online === 'boolean' ? status.online : r.online,
+          doorOpen: typeof status.doorOpen === 'boolean' ? status.doorOpen : r.doorOpen
+        };
+      })
+    );
+  };
+
+  // Vincula ou remove o Device ID da Tuya de uma sala (uso da Equipe 4 / Equipe 5)
+  const bindTuyaDoorDevice = (roomId, deviceId, dpCode = '') => {
+    saveDoorDeviceBinding(roomId, deviceId, dpCode);
+    const cleanId = String(deviceId || '').trim();
+    const cleanDp = String(dpCode || '').trim();
+    setRooms((prev) => {
+      const updated = prev.map((r) =>
+        r.id === roomId
+          ? {
+              ...r,
+              tuyaDoorDeviceId: cleanId || undefined,
+              tuyaDoorDpCode: cleanDp || undefined
+            }
+          : r
+      );
+      try {
+        saveRoomRegistry(window.localStorage, updated);
+      } catch {
+        // Ignora erro de escrita caso armazenamento esteja bloqueado
+      }
+      return updated;
+    });
+  };
+
+  // Executa comando IoT (API Tuya para portas vinculadas + simulação para demais casos)
   const executeRoomCommand = (roomId, commandType, nextValue, customLabel) => {
     if (!can('controls')) { showToast(accessDenied().error, 'error'); return; }
     const targetRoom = rooms.find((r) => r.id === roomId);
@@ -539,13 +587,49 @@ export function AutomationProvider({ children }) {
 
     if (loadingAction) return;
 
+    if (commandType === 'door') {
+      setLoadingAction('door');
+      sendTuyaDoorCommand(targetRoom, nextValue).then((result) => {
+        setLoadingAction(null);
+        if (!result.ok) {
+          registerAuditLog(
+            targetRoom,
+            customLabel?.equip || 'Porta',
+            customLabel?.action || (nextValue ? 'Abrir' : 'Fechar'),
+            'Falha'
+          );
+          showToast(
+            result.error || `Falha ao acionar porta de ${targetRoom.name}.`,
+            'error'
+          );
+          return;
+        }
+
+        setRooms((prev) =>
+          prev.map((r) =>
+            r.id === roomId ? { ...r, doorOpen: result.doorOpen } : r
+          )
+        );
+
+        const equipLabel = customLabel?.equip || 'Porta';
+        const actionLabel = customLabel?.action || (nextValue ? 'Abrir' : 'Fechar');
+        registerAuditLog(targetRoom, equipLabel, actionLabel, 'Sucesso');
+
+        const sourceTag = result.mode === 'tuya-cloud' ? '[API Tuya]' : '[Simulação IoT]';
+        showToast(
+          `${sourceTag} ${equipLabel} — ${actionLabel} em ${targetRoom.name}.`,
+          'success'
+        );
+      });
+      return;
+    }
+
     setLoadingAction(commandType);
     setTimeout(() => {
       setRooms((prev) =>
         prev.map((r) => {
           if (r.id !== roomId) return r;
           if (commandType === 'light') return { ...r, light: nextValue };
-          if (commandType === 'door') return { ...r, doorOpen: nextValue };
           if (commandType === 'ac') return { ...r, acOn: nextValue };
           if (commandType === 'temp') return { ...r, acTemp: nextValue };
           if (commandType === 'toggleOnline') return { ...r, online: nextValue };
@@ -580,26 +664,109 @@ export function AutomationProvider({ children }) {
       showToast('Aguarde a operação em andamento e tente novamente.', 'info');
       return;
     }
-    const batch = buildRoomCommandBatch(rooms, roomIds, command, enabled);
-    if (batch.entries.length) {
-      const timestamp = getCurrentTimestamp();
-      const batchId = createId('batch');
-      setRooms(batch.rooms);
-      setLogs((prev) => [
-        ...batch.entries.map((entry, index) => ({
-          ...entry, id: `log-${batchId}-${index}`, timestamp, period: '7d', user: userProfile.name
-        })),
-        ...prev
-      ]);
-      setLastSync(timestamp.replace(' - ', ' às '));
+
+    const ids = new Set(roomIds);
+    const affectsDoor = command === 'general' || command === 'door';
+    const tuyaDoorTargets = affectsDoor
+      ? rooms.filter(
+          (room) =>
+            ids.has(room.id) &&
+            room.active !== false &&
+            room.online &&
+            room.doorOpen !== enabled &&
+            Boolean(resolveRoomDoorDevice(room))
+        )
+      : [];
+
+    if (!tuyaDoorTargets.length) {
+      const batch = buildRoomCommandBatch(rooms, roomIds, command, enabled);
+      if (batch.entries.length) {
+        const timestamp = getCurrentTimestamp();
+        const batchId = createId('batch');
+        setRooms(batch.rooms);
+        setLogs((prev) => [
+          ...batch.entries.map((entry, index) => ({
+            ...entry, id: `log-${batchId}-${index}`, timestamp, period: '7d', user: userProfile.name
+          })),
+          ...prev
+        ]);
+        setLastSync(timestamp.replace(' - ', ' às '));
+      }
+      if (batch.offlineCount) {
+        showToast(`${batch.changedCount} dispositivo(s) atualizado(s). ${batch.offlineCount} ambiente(s) offline: comandos não executados.`, 'warning');
+      } else {
+        showToast(batch.changedCount
+          ? `${batch.changedCount} dispositivo(s) ${enabled ? 'ativado(s)' : 'desativado(s)'}.`
+          : 'Os dispositivos selecionados já estão no estado solicitado.', 'success');
+      }
+      return;
     }
-    if (batch.offlineCount) {
-      showToast(`${batch.changedCount} dispositivo(s) atualizado(s). ${batch.offlineCount} ambiente(s) offline: comandos não executados.`, 'warning');
-    } else {
-      showToast(batch.changedCount
-        ? `${batch.changedCount} dispositivo(s) ${enabled ? 'ativado(s)' : 'desativado(s)'}.`
-        : 'Os dispositivos selecionados já estão no estado solicitado.', 'success');
-    }
+
+    setLoadingAction('door');
+    Promise.all(
+      tuyaDoorTargets.map(async (room) => ({
+        roomId: room.id,
+        result: await sendTuyaDoorCommand(room, enabled)
+      }))
+    ).then((responses) => {
+      setLoadingAction(null);
+      const doorOutcomeByRoom = new Map(
+        responses.map((item) => [item.roomId, item.result])
+      );
+
+      const batch = buildRoomCommandBatch(rooms, roomIds, command, enabled);
+      const failedRoomIds = new Set();
+
+      const adjustedEntries = batch.entries.map((entry) => {
+        if (entry.equipment !== 'Porta' || entry.status !== 'Sucesso') return entry;
+        const matchedRoom = tuyaDoorTargets.find(
+          (r) => r.name === entry.room && r.floor === entry.floor
+        );
+        if (!matchedRoom) return entry;
+        const outcome = doorOutcomeByRoom.get(matchedRoom.id);
+        if (outcome && !outcome.ok) {
+          failedRoomIds.add(matchedRoom.id);
+          return { ...entry, status: 'Falha' };
+        }
+        return entry;
+      });
+
+      const adjustedRooms = batch.rooms.map((room) =>
+        failedRoomIds.has(room.id) ? { ...room, doorOpen: !enabled } : room
+      );
+      const adjustedChangedCount = Math.max(0, batch.changedCount - failedRoomIds.size);
+
+      if (adjustedEntries.length) {
+        const timestamp = getCurrentTimestamp();
+        const batchId = createId('batch');
+        setRooms(adjustedRooms);
+        setLogs((prev) => [
+          ...adjustedEntries.map((entry, index) => ({
+            ...entry,
+            id: `log-${batchId}-${index}`,
+            timestamp,
+            period: '7d',
+            user: userProfile.name
+          })),
+          ...prev
+        ]);
+        setLastSync(timestamp.replace(' - ', ' às '));
+      }
+
+      if (failedRoomIds.size || batch.offlineCount) {
+        showToast(
+          `${adjustedChangedCount} dispositivo(s) atualizado(s). ${failedRoomIds.size + batch.offlineCount} falha(s) de comunicação.`,
+          'warning'
+        );
+      } else {
+        showToast(
+          adjustedChangedCount
+            ? `${adjustedChangedCount} dispositivo(s) ${enabled ? 'ativado(s)' : 'desativado(s)'}.`
+            : 'Os dispositivos selecionados já estão no estado solicitado.',
+          'success'
+        );
+      }
+    });
   };
 
   const executeRoomCommands = (roomIds, command, enabled) => {
@@ -730,6 +897,7 @@ export function AutomationProvider({ children }) {
     setSelectedRoomId(room.id);
     setSelectedFloor(room.floor);
     setCurrentScreen('room-control');
+    syncRoomDoorStatus(room.id);
   };
 
   const value = {
@@ -786,6 +954,8 @@ export function AutomationProvider({ children }) {
     updateCurrentUserPhoto,
     showToast,
     registerAuditLog,
+    syncRoomDoorStatus,
+    bindTuyaDoorDevice,
     executeRoomCommand,
     executeRoomCommands,
     requestLogout,
