@@ -21,6 +21,8 @@ export function createRoom(rooms, input, id) {
 
   const tuyaDoorDeviceId = String(input.tuyaDoorDeviceId || '').trim();
   const tuyaDoorDpCode = String(input.tuyaDoorDpCode || '').trim();
+  const tuyaLightDeviceId = String(input.tuyaLightDeviceId || '').trim();
+  const tuyaLightDpCode = String(input.tuyaLightDpCode || '').trim();
 
   return {
     ok: true,
@@ -32,6 +34,8 @@ export function createRoom(rooms, input, id) {
       active: input.active !== false,
       ...(tuyaDoorDeviceId ? { tuyaDoorDeviceId } : {}),
       ...(tuyaDoorDpCode ? { tuyaDoorDpCode } : {}),
+      ...(tuyaLightDeviceId ? { tuyaLightDeviceId } : {}),
+      ...(tuyaLightDpCode ? { tuyaLightDpCode } : {}),
       online: true,
       light: false,
       doorOpen: false,
@@ -41,7 +45,7 @@ export function createRoom(rooms, input, id) {
   };
 }
 
-// Persiste o cadastro e os vínculos de dispositivos IoT (como o ID da porta na Tuya).
+// Persiste o cadastro e os vínculos de dispositivos IoT (porta e luz na Tuya/Smart Life).
 export function saveRoomRegistry(storage, rooms) {
   storage.setItem(ROOM_STORAGE_KEY, JSON.stringify(rooms.map(({
     id,
@@ -50,7 +54,9 @@ export function saveRoomRegistry(storage, rooms) {
     type,
     active,
     tuyaDoorDeviceId,
-    tuyaDoorDpCode
+    tuyaDoorDpCode,
+    tuyaLightDeviceId,
+    tuyaLightDpCode
   }) => ({
     id,
     name,
@@ -58,7 +64,9 @@ export function saveRoomRegistry(storage, rooms) {
     type,
     active: active !== false,
     ...(tuyaDoorDeviceId ? { tuyaDoorDeviceId } : {}),
-    ...(tuyaDoorDpCode ? { tuyaDoorDpCode } : {})
+    ...(tuyaDoorDpCode ? { tuyaDoorDpCode } : {}),
+    ...(tuyaLightDeviceId ? { tuyaLightDeviceId } : {}),
+    ...(tuyaLightDpCode ? { tuyaLightDpCode } : {})
   }))));
 }
 

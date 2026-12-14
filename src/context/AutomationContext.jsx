@@ -12,6 +12,12 @@ import {
   resolveRoomDoorDevice,
   saveDoorDeviceBinding
 } from '../services/tuyaDoorService';
+import {
+  sendTuyaLightCommand,
+  fetchTuyaLightStatus,
+  resolveRoomLightDevice,
+  saveLightDeviceBinding
+} from '../services/tuyaLightService';
 
 import { AutomationContext } from './automationState';
 import { createId } from '../services/createId';
@@ -562,7 +568,49 @@ export function AutomationProvider({ children }) {
     });
   };
 
-  // Executa comando IoT (API Tuya para portas vinculadas + simulação para demais casos)
+  // Sincroniza status real (online/offline e ligada/desligada) de uma luz vinculada à Tuya/Smart Life
+  const syncRoomLightStatus = async (roomId) => {
+    const targetRoom = rooms.find((r) => r.id === roomId);
+    if (!targetRoom || !resolveRoomLightDevice(targetRoom)) return;
+    const status = await fetchTuyaLightStatus(targetRoom);
+    if (!status.ok || status.skipped) return;
+    setRooms((prev) =>
+      prev.map((r) => {
+        if (r.id !== roomId) return r;
+        return {
+          ...r,
+          online: typeof status.online === 'boolean' ? status.online : r.online,
+          light: typeof status.light === 'boolean' ? status.light : r.light
+        };
+      })
+    );
+  };
+
+  // Vincula ou remove o Device ID da Tuya/Smart Life para iluminação de uma sala
+  const bindTuyaLightDevice = (roomId, deviceId, dpCode = '') => {
+    saveLightDeviceBinding(roomId, deviceId, dpCode);
+    const cleanId = String(deviceId || '').trim();
+    const cleanDp = String(dpCode || '').trim();
+    setRooms((prev) => {
+      const updated = prev.map((r) =>
+        r.id === roomId
+          ? {
+              ...r,
+              tuyaLightDeviceId: cleanId || undefined,
+              tuyaLightDpCode: cleanDp || undefined
+            }
+          : r
+      );
+      try {
+        saveRoomRegistry(window.localStorage, updated);
+      } catch {
+        // Ignora erro de escrita caso armazenamento esteja bloqueado
+      }
+      return updated;
+    });
+  };
+
+  // Executa comando IoT (API Tuya/Smart Life para portas e luzes + simulação para demais casos)
   const executeRoomCommand = (roomId, commandType, nextValue, customLabel) => {
     if (!can('controls')) { showToast(accessDenied().error, 'error'); return; }
     const targetRoom = rooms.find((r) => r.id === roomId);
@@ -587,35 +635,45 @@ export function AutomationProvider({ children }) {
 
     if (loadingAction) return;
 
-    if (commandType === 'door') {
-      setLoadingAction('door');
-      sendTuyaDoorCommand(targetRoom, nextValue).then((result) => {
+    if (commandType === 'door' || commandType === 'light') {
+      const isDoor = commandType === 'door';
+      const defaultEquip = isDoor ? 'Porta' : 'Luz';
+      const defaultAction = isDoor
+        ? (nextValue ? 'Abrir' : 'Fechar')
+        : (nextValue ? 'Ligar' : 'Desligar');
+      const runner = isDoor ? sendTuyaDoorCommand : sendTuyaLightCommand;
+
+      setLoadingAction(commandType);
+      runner(targetRoom, nextValue).then((result) => {
         setLoadingAction(null);
         if (!result.ok) {
           registerAuditLog(
             targetRoom,
-            customLabel?.equip || 'Porta',
-            customLabel?.action || (nextValue ? 'Abrir' : 'Fechar'),
+            customLabel?.equip || defaultEquip,
+            customLabel?.action || defaultAction,
             'Falha'
           );
           showToast(
-            result.error || `Falha ao acionar porta de ${targetRoom.name}.`,
+            result.error || `Falha ao acionar ${defaultEquip.toLowerCase()} de ${targetRoom.name}.`,
             'error'
           );
           return;
         }
 
         setRooms((prev) =>
-          prev.map((r) =>
-            r.id === roomId ? { ...r, doorOpen: result.doorOpen } : r
-          )
+          prev.map((r) => {
+            if (r.id !== roomId) return r;
+            return isDoor
+              ? { ...r, doorOpen: result.doorOpen }
+              : { ...r, light: result.light };
+          })
         );
 
-        const equipLabel = customLabel?.equip || 'Porta';
-        const actionLabel = customLabel?.action || (nextValue ? 'Abrir' : 'Fechar');
+        const equipLabel = customLabel?.equip || defaultEquip;
+        const actionLabel = customLabel?.action || defaultAction;
         registerAuditLog(targetRoom, equipLabel, actionLabel, 'Sucesso');
 
-        const sourceTag = result.mode === 'tuya-cloud' ? '[API Tuya]' : '[Simulação IoT]';
+        const sourceTag = result.mode === 'tuya-cloud' ? '[API Tuya / Smart Life]' : '[Simulação IoT]';
         showToast(
           `${sourceTag} ${equipLabel} — ${actionLabel} em ${targetRoom.name}.`,
           'success'
@@ -667,6 +725,7 @@ export function AutomationProvider({ children }) {
 
     const ids = new Set(roomIds);
     const affectsDoor = command === 'general' || command === 'door';
+    const affectsLight = command === 'general' || command === 'light';
     const tuyaDoorTargets = affectsDoor
       ? rooms.filter(
           (room) =>
@@ -677,8 +736,18 @@ export function AutomationProvider({ children }) {
             Boolean(resolveRoomDoorDevice(room))
         )
       : [];
+    const tuyaLightTargets = affectsLight
+      ? rooms.filter(
+          (room) =>
+            ids.has(room.id) &&
+            room.active !== false &&
+            room.online &&
+            room.light !== enabled &&
+            Boolean(resolveRoomLightDevice(room))
+        )
+      : [];
 
-    if (!tuyaDoorTargets.length) {
+    if (!tuyaDoorTargets.length && !tuyaLightTargets.length) {
       const batch = buildRoomCommandBatch(rooms, roomIds, command, enabled);
       if (batch.entries.length) {
         const timestamp = getCurrentTimestamp();
@@ -702,39 +771,65 @@ export function AutomationProvider({ children }) {
       return;
     }
 
-    setLoadingAction('door');
-    Promise.all(
-      tuyaDoorTargets.map(async (room) => ({
-        roomId: room.id,
-        result: await sendTuyaDoorCommand(room, enabled)
-      }))
-    ).then((responses) => {
+    setLoadingAction(affectsLight && !affectsDoor ? 'light' : 'door');
+    Promise.all([
+      Promise.all(
+        tuyaDoorTargets.map(async (room) => ({
+          roomId: room.id,
+          result: await sendTuyaDoorCommand(room, enabled)
+        }))
+      ),
+      Promise.all(
+        tuyaLightTargets.map(async (room) => ({
+          roomId: room.id,
+          result: await sendTuyaLightCommand(room, enabled)
+        }))
+      )
+    ]).then(([doorResponses, lightResponses]) => {
       setLoadingAction(null);
       const doorOutcomeByRoom = new Map(
-        responses.map((item) => [item.roomId, item.result])
+        doorResponses.map((item) => [item.roomId, item.result])
+      );
+      const lightOutcomeByRoom = new Map(
+        lightResponses.map((item) => [item.roomId, item.result])
       );
 
       const batch = buildRoomCommandBatch(rooms, roomIds, command, enabled);
-      const failedRoomIds = new Set();
+      const failedDoorRoomIds = new Set();
+      const failedLightRoomIds = new Set();
 
       const adjustedEntries = batch.entries.map((entry) => {
-        if (entry.equipment !== 'Porta' || entry.status !== 'Sucesso') return entry;
-        const matchedRoom = tuyaDoorTargets.find(
-          (r) => r.name === entry.room && r.floor === entry.floor
-        );
-        if (!matchedRoom) return entry;
-        const outcome = doorOutcomeByRoom.get(matchedRoom.id);
-        if (outcome && !outcome.ok) {
-          failedRoomIds.add(matchedRoom.id);
-          return { ...entry, status: 'Falha' };
+        if (entry.status !== 'Sucesso') return entry;
+        if (entry.equipment === 'Porta') {
+          const matchedRoom = tuyaDoorTargets.find(
+            (r) => r.name === entry.room && r.floor === entry.floor
+          );
+          const outcome = matchedRoom ? doorOutcomeByRoom.get(matchedRoom.id) : null;
+          if (outcome && !outcome.ok) {
+            failedDoorRoomIds.add(matchedRoom.id);
+            return { ...entry, status: 'Falha' };
+          }
+        }
+        if (entry.equipment === 'Luz') {
+          const matchedRoom = tuyaLightTargets.find(
+            (r) => r.name === entry.room && r.floor === entry.floor
+          );
+          const outcome = matchedRoom ? lightOutcomeByRoom.get(matchedRoom.id) : null;
+          if (outcome && !outcome.ok) {
+            failedLightRoomIds.add(matchedRoom.id);
+            return { ...entry, status: 'Falha' };
+          }
         }
         return entry;
       });
 
-      const adjustedRooms = batch.rooms.map((room) =>
-        failedRoomIds.has(room.id) ? { ...room, doorOpen: !enabled } : room
-      );
-      const adjustedChangedCount = Math.max(0, batch.changedCount - failedRoomIds.size);
+      const adjustedRooms = batch.rooms.map((room) => ({
+        ...room,
+        ...(failedDoorRoomIds.has(room.id) ? { doorOpen: !enabled } : {}),
+        ...(failedLightRoomIds.has(room.id) ? { light: !enabled } : {})
+      }));
+      const totalFailures = failedDoorRoomIds.size + failedLightRoomIds.size;
+      const adjustedChangedCount = Math.max(0, batch.changedCount - totalFailures);
 
       if (adjustedEntries.length) {
         const timestamp = getCurrentTimestamp();
@@ -753,9 +848,9 @@ export function AutomationProvider({ children }) {
         setLastSync(timestamp.replace(' - ', ' às '));
       }
 
-      if (failedRoomIds.size || batch.offlineCount) {
+      if (totalFailures || batch.offlineCount) {
         showToast(
-          `${adjustedChangedCount} dispositivo(s) atualizado(s). ${failedRoomIds.size + batch.offlineCount} falha(s) de comunicação.`,
+          `${adjustedChangedCount} dispositivo(s) atualizado(s). ${totalFailures + batch.offlineCount} falha(s) de comunicação.`,
           'warning'
         );
       } else {
@@ -956,6 +1051,8 @@ export function AutomationProvider({ children }) {
     registerAuditLog,
     syncRoomDoorStatus,
     bindTuyaDoorDevice,
+    syncRoomLightStatus,
+    bindTuyaLightDevice,
     executeRoomCommand,
     executeRoomCommands,
     requestLogout,

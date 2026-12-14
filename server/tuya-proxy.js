@@ -32,7 +32,14 @@ const PORT = Number(process.env.TUYA_PROXY_PORT || 3001);
 const BASE_URL = (process.env.TUYA_BASE_URL || 'https://openapi.tuyaus.com').replace(/\/$/, '');
 const CLIENT_ID = process.env.TUYA_CLIENT_ID || '';
 const CLIENT_SECRET = process.env.TUYA_CLIENT_SECRET || '';
-const DEFAULT_DP_CODE = process.env.TUYA_DOOR_DP_CODE || 'switch_1';
+const DEFAULT_DOOR_DP_CODE = process.env.TUYA_DOOR_DP_CODE || 'switch_1';
+const DEFAULT_LIGHT_DP_CODE = process.env.TUYA_LIGHT_DP_CODE || 'switch_led';
+const ALLOWED_ORIGINS = new Set(
+  (process.env.CORS_ALLOWED_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173')
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/$/, ''))
+    .filter(Boolean)
+);
 
 let cachedToken = {
   accessToken: '',
@@ -136,14 +143,54 @@ async function tuyaRequest(method, apiPath, bodyObj = null) {
   return data.result;
 }
 
-function sendJson(res, statusCode, payload) {
+async function fetchTuyaDeviceBooleanState(deviceId, dpCode) {
+  const [info, statusList] = await Promise.all([
+    tuyaRequest('GET', `/v1.0/iot-03/devices/${deviceId}`),
+    tuyaRequest('GET', `/v1.0/iot-03/devices/${deviceId}/status`)
+  ]);
+
+  const targetDp = Array.isArray(statusList)
+    ? statusList.find((item) => item.code === dpCode)
+    : null;
+
+  return {
+    online: Boolean(info?.online),
+    value: targetDp ? Boolean(targetDp.value) : null,
+    rawStatus: statusList
+  };
+}
+
+async function sendTuyaDeviceBooleanCommand(deviceId, dpCode, value) {
+  return tuyaRequest('POST', `/v1.0/iot-03/devices/${deviceId}/commands`, {
+    commands: [{ code: dpCode, value: Boolean(value) }]
+  });
+}
+
+function resolveCors(req) {
+  const origin = req.headers.origin ? String(req.headers.origin).trim().replace(/\/$/, '') : '';
+  if (!origin) {
+    return { allowed: true, headers: {} };
+  }
+  if (!ALLOWED_ORIGINS.has(origin)) {
+    return { allowed: false, headers: { Vary: 'Origin' } };
+  }
+  return {
+    allowed: true,
+    headers: {
+      'Access-Control-Allow-Origin': origin,
+      'Vary': 'Origin',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type'
+    }
+  };
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type'
+    ...extraHeaders
   });
-  res.end(JSON.stringify(payload));
+  res.end(statusCode === 204 ? undefined : JSON.stringify(payload));
 }
 
 function readRequestBody(req) {
@@ -165,9 +212,16 @@ function readRequestBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
-  if (req.method === 'OPTIONS') {
-    return sendJson(res, 204, {});
+  const cors = resolveCors(req);
+  if (!cors.allowed) {
+    return sendJson(res, 403, { ok: false, error: 'Origem não autorizada pelo CORS.' }, cors.headers);
   }
+
+  if (req.method === 'OPTIONS') {
+    return sendJson(res, 204, {}, cors.headers);
+  }
+
+  const respond = (statusCode, payload) => sendJson(res, statusCode, payload, cors.headers);
 
   const url = new URL(req.url, `http://localhost:${PORT}`);
   const pathname = url.pathname;
@@ -176,68 +230,63 @@ const server = http.createServer(async (req, res) => {
     // 1. Verificação de status da integração (para a TI testar se as chaves funcionam)
     if (req.method === 'GET' && pathname === '/api/tuya/health') {
       if (!isConfigured()) {
-        return sendJson(res, 200, {
+        return respond(200, {
           ok: true,
           configured: false,
           mode: 'simulation',
+          defaultDpCode: DEFAULT_DOOR_DP_CODE,
+          defaultDoorDpCode: DEFAULT_DOOR_DP_CODE,
+          defaultLightDpCode: DEFAULT_LIGHT_DP_CODE,
           message: 'Credenciais Tuya ainda não configuradas no arquivo .env.'
         });
       }
 
       await getAccessToken();
-      return sendJson(res, 200, {
+      return respond(200, {
         ok: true,
         configured: true,
         mode: 'tuya-cloud',
         baseUrl: BASE_URL,
-        defaultDpCode: DEFAULT_DP_CODE
+        defaultDpCode: DEFAULT_DOOR_DP_CODE,
+        defaultDoorDpCode: DEFAULT_DOOR_DP_CODE,
+        defaultLightDpCode: DEFAULT_LIGHT_DP_CODE
       });
     }
 
-    // 2. Consulta status real (online/offline e aberta/fechada) de uma porta específica
-    const statusMatch = pathname.match(/^\/api\/tuya\/doors\/([^/]+)\/status$/);
-    if (req.method === 'GET' && statusMatch) {
-      const deviceId = decodeURIComponent(statusMatch[1]);
+    // 2. Consulta status real (online/offline e aberta/fechada) de uma porta específica na Tuya
+    const doorStatusMatch = pathname.match(/^\/api\/tuya\/doors\/([^/]+)\/status$/);
+    if (req.method === 'GET' && doorStatusMatch) {
+      const deviceId = decodeURIComponent(doorStatusMatch[1]);
       if (!isConfigured()) {
-        return sendJson(res, 503, { ok: false, configured: false, error: 'Credenciais Tuya ausentes no .env.' });
+        return respond(503, { ok: false, configured: false, error: 'Credenciais Tuya ausentes no .env.' });
       }
 
-      const [info, statusList] = await Promise.all([
-        tuyaRequest('GET', `/v1.0/iot-03/devices/${deviceId}`),
-        tuyaRequest('GET', `/v1.0/iot-03/devices/${deviceId}/status`)
-      ]);
+      const dpCode = url.searchParams.get('dpCode') || DEFAULT_DOOR_DP_CODE;
+      const state = await fetchTuyaDeviceBooleanState(deviceId, dpCode);
 
-      const dpCode = url.searchParams.get('dpCode') || DEFAULT_DP_CODE;
-      const doorDp = Array.isArray(statusList)
-        ? statusList.find((item) => item.code === dpCode)
-        : null;
-
-      return sendJson(res, 200, {
+      return respond(200, {
         ok: true,
         deviceId,
-        online: Boolean(info?.online),
-        doorOpen: doorDp ? Boolean(doorDp.value) : null,
-        rawStatus: statusList
+        online: state.online,
+        doorOpen: state.value,
+        rawStatus: state.rawStatus
       });
     }
 
-    // 3. Envia comando de abrir (true) ou fechar (false) para a porta
-    const cmdMatch = pathname.match(/^\/api\/tuya\/doors\/([^/]+)\/command$/);
-    if (req.method === 'POST' && cmdMatch) {
-      const deviceId = decodeURIComponent(cmdMatch[1]);
+    // 5. Envia comando de abrir (true) ou fechar (false) para a porta na Tuya
+    const doorCmdMatch = pathname.match(/^\/api\/tuya\/doors\/([^/]+)\/command$/);
+    if (req.method === 'POST' && doorCmdMatch) {
+      const deviceId = decodeURIComponent(doorCmdMatch[1]);
       if (!isConfigured()) {
-        return sendJson(res, 503, { ok: false, configured: false, error: 'Credenciais Tuya ausentes no .env.' });
+        return respond(503, { ok: false, configured: false, error: 'Credenciais Tuya ausentes no .env.' });
       }
 
       const body = await readRequestBody(req);
       const open = Boolean(body.open);
-      const dpCode = body.dpCode || DEFAULT_DP_CODE;
+      const dpCode = body.dpCode || DEFAULT_DOOR_DP_CODE;
+      const result = await sendTuyaDeviceBooleanCommand(deviceId, dpCode, open);
 
-      const result = await tuyaRequest('POST', `/v1.0/iot-03/devices/${deviceId}/commands`, {
-        commands: [{ code: dpCode, value: open }]
-      });
-
-      return sendJson(res, 200, {
+      return respond(200, {
         ok: true,
         deviceId,
         open,
@@ -246,9 +295,51 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada no proxy Tuya.' });
+    // 6. Consulta status real (online/offline e ligada/desligada) de uma luz específica na Tuya / Smart Life
+    const lightStatusMatch = pathname.match(/^\/api\/tuya\/lights\/([^/]+)\/status$/);
+    if (req.method === 'GET' && lightStatusMatch) {
+      const deviceId = decodeURIComponent(lightStatusMatch[1]);
+      if (!isConfigured()) {
+        return respond(503, { ok: false, configured: false, error: 'Credenciais Tuya ausentes no .env.' });
+      }
+
+      const dpCode = url.searchParams.get('dpCode') || DEFAULT_LIGHT_DP_CODE;
+      const state = await fetchTuyaDeviceBooleanState(deviceId, dpCode);
+
+      return respond(200, {
+        ok: true,
+        deviceId,
+        online: state.online,
+        on: state.value,
+        rawStatus: state.rawStatus
+      });
+    }
+
+    // 7. Envia comando de ligar (true) ou desligar (false) para uma luz na Tuya / Smart Life
+    const lightCmdMatch = pathname.match(/^\/api\/tuya\/lights\/([^/]+)\/command$/);
+    if (req.method === 'POST' && lightCmdMatch) {
+      const deviceId = decodeURIComponent(lightCmdMatch[1]);
+      if (!isConfigured()) {
+        return respond(503, { ok: false, configured: false, error: 'Credenciais Tuya ausentes no .env.' });
+      }
+
+      const body = await readRequestBody(req);
+      const on = Boolean(body.on);
+      const dpCode = body.dpCode || DEFAULT_LIGHT_DP_CODE;
+      const result = await sendTuyaDeviceBooleanCommand(deviceId, dpCode, on);
+
+      return respond(200, {
+        ok: true,
+        deviceId,
+        on,
+        dpCode,
+        tuyaResult: result
+      });
+    }
+
+    return respond(404, { ok: false, error: 'Rota não encontrada no proxy Tuya.' });
   } catch (err) {
-    return sendJson(res, 502, {
+    return respond(502, {
       ok: false,
       error: err.message || 'Erro de comunicação com a API Tuya.'
     });
@@ -256,6 +347,6 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`[AUTOCET - Equipe 4] Proxy Tuya ativo em http://localhost:${PORT}`);
-  console.log(`[AUTOCET - Equipe 4] Status das chaves .env: ${isConfigured() ? 'CONFIGURADO' : 'AGUARDANDO CREDENCIAIS DA TI'}`);
+  console.log(`[AUTOCET] Servidor API & Proxy Tuya/Smart Life ativo em http://localhost:${PORT}`);
+  console.log(`[AUTOCET] Status das chaves .env: ${isConfigured() ? 'CONFIGURADO (Tuya Cloud)' : 'MODO SIMULACAO (aguardando credenciais no .env)'}`);
 });

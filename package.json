@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host --open",
+    "server": "node server/tuya-proxy.js",
     "build": "vite build",
     "lint": "oxlint",
     "test": "node --test src/services/*.test.js",
